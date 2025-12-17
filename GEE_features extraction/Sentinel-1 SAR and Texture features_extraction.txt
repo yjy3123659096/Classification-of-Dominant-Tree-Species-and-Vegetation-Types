@@ -1,0 +1,72 @@
+Map.centerObject(table,6);
+var roi = table.geometry();
+
+// 加载 Sentinel-1 雷达影像集合
+var s1 = ee.ImageCollection('COPERNICUS/S1_GRD');
+var s1_img = s1.filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+              .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+              .filter(ee.Filter.eq('instrumentMode', 'IW'))
+              //降轨数据 'DESCENDING' 'ASCENDING'
+              .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+              .filterBounds(roi)
+              .filterDate("2021-01-01", "2021-12-31")
+              .median()
+              .clip(roi)
+print(s1_img)
+var diff=(s1_img.select('VV').subtract(s1_img.select('VH'))).rename('diff')
+var ratio=(s1_img.select('VV').divide(s1_img.select('VH'))).rename('ratio')
+var s1_leida = s1_img.addBands(diff).addBands(ratio).float();
+print(s1_leida);
+
+
+// 无归一化
+// var s1_sar = s1_leida.select('VV','VH','diff','ratio')
+// 归一化
+var adjusted = s1_leida.select(['VV', 'VH', 'diff']).divide(30);
+var s1_sar = adjusted.addBands(s1_leida.select('ratio'));
+
+
+print(s1_sar)
+Map.addLayer(s1_sar, {min:-1, max:1}, 'SAR Features');
+Export.image.toDrive({
+  image:s1_sar,
+  description:"s1_sar",
+  fileNamePrefix: "s1_sar",
+  scale: 10,
+  region: roi,
+  crs:'EPSG:4326',
+  maxPixels: 1e13
+});
+
+// sentinel-1纹理特征提取
+var gray = s1_img.expression(
+      '(0.4 * VV) + (0.4 * VH)', {
+      'VV': s1_img.select('VV'),
+      'VH': s1_img.select('VH'),
+}).rename('gray');
+var glcm = gray.unitScale(0,0.30).multiply(100).toInt().glcmTexture({size: 1,kernel:null});
+// print('glcm',glcm)
+var band_glcm = glcm.select(['gray_asm','gray_contrast','gray_corr','gray_var','gray_idm',
+                            'gray_savg','gray_svar','gray_sent','gray_ent']);
+var minMax = band_glcm.reduceRegion({
+  reducer: ee.Reducer.minMax(),
+  geometry: roi,
+  scale: 10,
+  maxPixels: 1e16,
+});
+var glcm_s1 = ee.ImageCollection.fromImages(
+  band_glcm.bandNames().map(function(name){
+    name = ee.String(name);
+    var band = band_glcm.select(name);
+    return band.unitScale(ee.Number(minMax.get(name.cat('_min'))), ee.Number(minMax.get(name.cat('_max'))))
+})).toBands().rename(band_glcm.bandNames());
+print(glcm_s1)
+Export.image.toDrive({
+  image:glcm_s1,
+  description:"glcm_s1",
+  fileNamePrefix: "glcm_s1",
+  scale: 10,
+  region: roi,
+  crs:'EPSG:4326',
+  maxPixels: 1e13
+});

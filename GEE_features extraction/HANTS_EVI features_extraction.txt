@@ -1,0 +1,122 @@
+Map.centerObject(table,6);
+var roi = table.geometry();
+Map.addLayer(roi,{min:0,max:1},'roi')
+// 此字段包含以毫秒为单位的UNIX时间
+var timeField = 'system:time_start';
+// 计算EVI
+var addVariables = function(image) {
+  // 计算自纪元以来的小数年时间
+  var date = ee.Date(image.get(timeField));
+  var years = date.difference(ee.Date('1970-01-01'), 'year');
+  // 返回添加了波段的图像
+  var evi = image.expression(
+  '2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))', {
+  'NIR': image.select('B8'),
+  'RED': image.select('B4'),
+  'BLUE': image.select('B2')
+  }).rename('EVI');
+  return image
+    // 添加EVI波段
+    .addBands(evi).float()
+    // 添加time波段
+    .addBands(ee.Image(years).rename('t').float())
+    // 添加constant波段
+    .addBands(ee.Image.constant(1));
+};
+var Sentinel2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED');
+var filteredLandsat = Sentinel2
+  .filterBounds(roi)
+  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE',"less_than",30)
+  .filterDate('2021-01-01', '2021-12-31')
+  .map(addVariables)
+  .map(function(image) {
+          var edge = image.lt(-30.0);
+          var maskedImage = image.mask().and(edge.not());
+          return image.updateMask(maskedImage).clip(roi);
+        })
+  ;
+print('filteredLandsat',filteredLandsat);
+// Name of the dependent variable.
+var dependent = ee.String('EVI');
+// Use these independent variables in the harmonic regression.
+var harmonicIndependents = ee.List(['constant', 't', 'cos', 'sin']);
+
+// Add harmonic terms as new image bands.
+var harmonicLandsat = filteredLandsat.map(function(image) {
+  var timeRadians = image.select('t').multiply(2 * Math.PI);
+  var sinCoeff = timeRadians.sin();
+  var cosCoeff = timeRadians.cos();
+  var phase = cosCoeff.atan2(sinCoeff);
+  var amplitude = cosCoeff.hypot(sinCoeff);
+  return image
+    .addBands(sinCoeff.rename('cos'))
+    .addBands(cosCoeff.rename('sin'))
+    .addBands(phase.rename('phase'))//相位角
+    .addBands(amplitude.rename('amplitude'));//振幅;
+});
+// The output of the regression reduction is a 4x1 array image.
+var harmonicTrend = harmonicLandsat
+  .select(harmonicIndependents.add(dependent))
+  .reduce(ee.Reducer.linearRegression(harmonicIndependents.length(), 1));
+print(harmonicTrend)
+// Turn the array image into a multi-band image of coefficients.
+var harmonicTrendCoefficients = harmonicTrend.select('coefficients')
+  .arrayProject([0])
+  .arrayFlatten([harmonicIndependents]);
+print('harmonicTrendCoefficients',harmonicTrendCoefficients);
+// Compute fitted values.
+var fittedHarmonic = harmonicLandsat.map(function(image) {
+  return image.addBands(
+    image.select(harmonicIndependents)
+      .multiply(harmonicTrendCoefficients)
+      .reduce('sum')
+      .rename('fitted'))
+      ;
+});
+print('fittedHarmonic',fittedHarmonic);
+
+// Plot the fitted model and the original data at the ROI.
+// print(ui.Chart.image.series({
+//   imageCollection:fittedHarmonic.select(['EVI','fitted']),
+//   region:geometry, 
+//   xProperty: 'system:time_start',
+//   reducer:ee.Reducer.mean(), 
+//   scale: 10
+// }) .setSeriesNames(['EVI', 'HANTS']) 
+//     .setOptions({
+//       title: 'Harmonic model: original and fitted values',
+//       lineWidth: 1,
+//       pointSize: 3,
+// }));
+// Compute phase and amplitude.
+var EVI_phase = harmonicTrendCoefficients.select('cos').atan2(
+            harmonicTrendCoefficients.select('sin'));
+
+var EVI_amplitude = harmonicTrendCoefficients.select('cos').hypot(
+                harmonicTrendCoefficients.select('sin'));
+var EVI_Max = harmonicTrendCoefficients.select('cos').reduce('max');
+
+// // Use the HSV to RGB transform to display phase and amplitude
+var rgb = EVI_phase.unitScale(-Math.PI, Math.PI).addBands(
+          EVI_amplitude.multiply(2.5)).addBands(
+          ee.Image(1)).hsvToRgb();
+print('rgb',rgb);
+// Map.addLayer(rgb, {}, 'phase (hue), amplitude (saturation)');
+Map.addLayer(EVI_phase, {}, 'EVI_phase');
+Map.addLayer(EVI_amplitude, {}, 'EVI_amplitude');
+Export.image.toDrive({
+      image:EVI_phase,
+      description:'EVI_phase',
+      scale:10,
+      maxPixels: 1e13,
+      crs:'EPSG:4326',
+      region:roi,
+    });
+    Export.image.toDrive({
+      image:EVI_amplitude,
+      description:'EVI_amplitude',
+      scale:10,
+      maxPixels: 1e13,
+      crs:'EPSG:4326',
+      region:roi,
+    });

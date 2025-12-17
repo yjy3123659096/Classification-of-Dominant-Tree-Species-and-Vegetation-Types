@@ -1,0 +1,36 @@
+// 设置地图视图中心和感兴趣区域（ROI）
+Map.centerObject(table, 9);
+var roi = table.geometry();
+
+// 加载 JAXA/ALOS/PALSAR/YEARLY/SAR_EPOCH 数据集，选择2017年的产品
+var palsarEpoch = ee.ImageCollection("JAXA/ALOS/PALSAR/YEARLY/SAR_EPOCH")
+                    .filter(ee.Filter.calendarRange(2023, 2023, 'year'));
+var palsar = ee.Image(palsarEpoch.median()).clip(roi);
+print('原始PALSAR影像:', palsar);
+
+// 计算 HH 与 HV 波段的差值和比值
+var diff = palsar.select('HH').subtract(palsar.select('HV')).rename('diff');
+var ratio = palsar.select('HH').divide(palsar.select('HV')).rename('ratio');
+
+// 将差值和比值添加到原影像中，并转换为浮点型
+var palsarProcessed = palsar.addBands(diff).addBands(ratio).float();
+print('添加diff和ratio波段后的PALSAR影像:', palsarProcessed);
+
+// 归一化处理（对 HH、HV 和 diff 波段除以30，ratio 保持不变）
+var adjusted = palsarProcessed.select(['HH', 'HV', 'diff']).divide(30);
+var palsarSar = adjusted.addBands(palsarProcessed.select('ratio'));
+print('归一化后的PALSAR影像:', palsarSar);
+
+// 在地图上显示处理后的PALSAR影像
+Map.addLayer(palsarSar, {min: 0, max: 100}, 'PALSAR Features');
+
+// 导出影像到 Google Drive
+Export.image.toDrive({
+  image: palsarSar,
+  description: "palsar_sar",
+  fileNamePrefix: "palsar_sar",
+  scale: 25,
+  region: roi,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});

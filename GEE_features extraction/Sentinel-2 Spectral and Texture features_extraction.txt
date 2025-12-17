@@ -1,0 +1,81 @@
+Map.centerObject(table,6);
+var roi = table.geometry();
+
+// 去云函数
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000);
+}
+
+// 筛选S2影像
+var s2_img = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+                  .filterBounds(roi)
+                  .filterDate('2023-01-01', '2023-12-31')
+                  // .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+                  .map(maskS2clouds)
+                  .map(function(image){return image.clip(roi)})
+                  .median();
+
+// 计算植被指数
+var ndvi = s2_img.normalizedDifference(['B8', 'B4']).rename('ndvi');
+var evi = s2_img.expression(
+  '2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))', {
+    'NIR': s2_img.select('B8'),
+    'RED': s2_img.select('B4'),
+    'BLUE': s2_img.select('B2')
+  }).rename('evi').float();
+
+// 合并波段
+var s2_img0 = s2_img.addBands(ndvi).addBands(evi);
+var s2_guangpu = s2_img0.select('B2','B3','B4','B5','B6','B7','B8','B8A','B11','B12','ndvi','evi');
+
+// 导出（保持原有参数）
+Export.image.toDrive({
+  image: s2_guangpu,
+  description: "s2_guangpu",
+  fileNamePrefix: "s2_guangpu",
+  scale: 10,
+  region: roi,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+
+// sentinel-2纹理特征提取
+var gray = s2_img.expression(
+      '(0.3 * NIR) + (0.59 * R) + (0.11 * G)', {
+      'NIR': s2_img.select('B8'),
+      'R': s2_img.select('B4'),
+      'G': s2_img.select('B3'),
+}).rename('gray');
+var glcm = gray.unitScale(0,0.30).multiply(100).toInt().glcmTexture({size: 1,kernel:null});
+// print('glcm',glcm)
+var band_glcm = glcm.select(['gray_asm','gray_contrast','gray_corr','gray_var','gray_idm',
+                            'gray_savg','gray_svar','gray_sent','gray_ent']);
+var minMax = band_glcm.reduceRegion({
+  reducer: ee.Reducer.minMax(),
+  geometry: roi,
+  scale: 10,
+  maxPixels: 1e16,
+});
+var glcm_s2 = ee.ImageCollection.fromImages(
+  band_glcm.bandNames().map(function(name){
+    name = ee.String(name);
+    var band = band_glcm.select(name);
+    return band.unitScale(ee.Number(minMax.get(name.cat('_min'))), ee.Number(minMax.get(name.cat('_max'))))
+})).toBands().rename(band_glcm.bandNames());
+print(glcm_s2)
+// Map.addLayer(glcm_s2.select('gray_asm'),{max:1}, 'gray_asm_s2')
+Export.image.toDrive({
+  image:glcm_s2,
+  description:"glcm_s2",
+  fileNamePrefix: "glcm_s2",
+  scale: 10,
+  region: roi,
+  crs:'EPSG:4326',
+  maxPixels: 1e13
+});
